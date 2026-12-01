@@ -1,17 +1,17 @@
 #pragma region VEXcode Generated Robot Configuration
-// Make sure all required headers are included.
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <math.h>
 #include <string.h>
-
 #include "vex.h"
-
+#include "iq_cpp.h"
 using namespace vex;
+
 
 // Brain should be defined by default
 brain Brain;
+
 
 // START IQ MACROS
 #define waitUntil(condition)                                                   \
@@ -19,13 +19,16 @@ brain Brain;
     wait(5, msec);                                                             \
   } while (!(condition))
 
+
 #define repeat(iterations)                                                     \
   for (int iterator = 0; iterator < iterations; iterator++)
 // END IQ MACROS
 
+
 // Robot configuration code.
 inertial BrainInertial = inertial();
 controller Controller = controller();
+
 
 // generating and setting random seed
 void initializeRandomSeed(){
@@ -41,455 +44,575 @@ void initializeRandomSeed(){
   srand(seed);
 }
 
+
 void vexcodeInit() {
   // Initializing random seed.
   initializeRandomSeed();
 }
 
+
+
 // define variable for remote controller enable/disable
 bool RemoteControlCodeEnabled = true;
 
+
 #pragma endregion VEXcode Generated Robot Configuration
 
-// Include the IQ Library
-#include "iq_cpp.h"
 
-// Allows for easier use of the VEX Library
-using namespace vex;
-
-
-// =============================================================================
-//  Record-and-Replay Robotic Arm (VEX IQ)
-//
-//  Controls:
-//    Joysticks        - manual control (base, shoulder, gripper)
-//    LDown (hold)     - record a movement
-//    LUp              - start replay / press again to stop
-//    RUp or Touch LED - shut down (arm returns to home position)
-//
-//  Touch LED colours:
-//    Blue = manual, blinking red = recording, green = replaying,
-//    purple = shutting down
-// =============================================================================
-
-
-// -----------------------------------------------------------------------------
-// Devices and global variables
-// -----------------------------------------------------------------------------
+// delcaring motors and sensros
 motor baseMotor = motor(PORT1, false);
 motor v1Motor = motor(PORT2, false);
+motor v2Motor = motor (PORT3, false);
 motor gripperMotor = motor (PORT4, false);
-bool gripperPickup[1000] = {};      // true if an object was in the gripper at each recorded sample
+timer SensorDisplayTimer;
+timer ShutdownStallTimer;      
+bool gripperPickup[1000] = {};      // gripper object pickup array
 optical Optical3 = optical(PORT5);
 distance Distance = distance(PORT6);
 touchled TouchLED9 = touchled(PORT9);
 bool running = true;
 timer timeStop;
 
-// Joint limits in degrees, so the joints cannot over-rotate and pull on the wires
-const double BaseLimit = 270.0;
-const double v1Limit = 180.0;
-const double gripLimit = 360.0;
+
+// degree limits for all the motors so we dont screw up the wires, change later when motors are in the arms
+const double BaseLimit = 720.0;
+const double v1Limit = 225.0;
+const double v2Limit = 225.0;
+const double gripLimit = 315.0;
 
 
-// -----------------------------------------------------------------------------
-// Setup
-// -----------------------------------------------------------------------------
+double BaseMotorPos[1000] = {};    
+double v1MotorPos[1000] = {};      
+double v2MotorPos[1000] = {};      
+double gripperMotorPos[1000] = {};
+int SampleCount = 0;              
+timer SampleTimer;                
+const int SAMPLE_MS = 50;          
+const int MAX_SAMPLES = 1000;    
+const double TOLERANCE = 3;        
+const double HOME_POS = 0;        
+const double SNAP = 1.5;            
+const double MIN_SPEED = 8;        
+const double MAX_SPEED = 70;        
+const double DEADBAND = 2;        
+
+
+const double PICKUP_DISTANCE_MM = 80.0;
+const int PICKUP_TIMEOUT_MS = 1000;
+int pickupSamples = 0;
+
+int baseSpeed = 0;
+int v1Speed   = 0;
+int v2Speed   = 0;
+int gripSpeed = 0;
+
+
+const int ACCEL_STEP = 10;  
+
+
+
+
 void InitProgram()
 {
   BrainInertial.calibrate();
   while (BrainInertial.isCalibrating()) {}
-  BrainInertial.resetRotation();
+
+  gripperMotor.spin(reverse, 50, percent);
+  wait(500, msec);
+  gripperMotor.stop();
+  gripperMotor.setPosition(0, degrees);
+
+
+  v1Motor.spin(reverse,25,percent);
+  wait(500, msec);
+  v1Motor.setPosition(0, degrees);
+  v1Motor.spin(forward,25,percent);
+  wait(750, msec);
+  v1Motor.stop();
+
+  
+  v2Motor.spin(forward,25,percent);
+  wait(600, msec);
+  v2Motor.spin(reverse,25,percent);
+  wait(500, msec);
+  v2Motor.setPosition(0, degrees);
+  wait(1250, msec);
+  v2Motor.stop();
+
+  
+  baseMotor.setPosition(0, degrees);
+
   Brain.Screen.setCursor(1, 1);
+  BrainInertial.resetRotation();
+
 }
 
 
-// -----------------------------------------------------------------------------
-// Manual control
-// -----------------------------------------------------------------------------
-
-// Converts a joystick reading (-100..100) into a motor speed (-maxSpeed..maxSpeed).
-// Small readings are ignored (deadband) to filter out controller drift.
 int JoystickToSpeed(int axisValue, int maxSpeed)
 {
-   // Readings under 5 are treated as controller drift
-   if(abs(axisValue) < 5)
-   {
-        return 0;
-   }
 
-   // Speed is proportional to the joystick position,
-   // e.g. 50% on the joystick with a max speed of 100 gives a speed of 50
-   return axisValue * maxSpeed / 100;
+
+  if(abs(axisValue) < 5)
+  {
+    return 0;
+  }
+
+
+  return axisValue * maxSpeed / 100;
 }
 
-// Runs one joint at a signed speed (positive = forward, negative = reverse),
-// but only while it stays between 0 and its joint limit.
-// The motor is passed by reference so the real motor object is controlled.
+
+int V1JoystickToSpeed(int axisValue, int maxSpeed)
+{
+
+
+  if(abs(axisValue) < 5)
+  {
+    return 0;
+  }
+
+
+  if (axisValue < 0)
+  {
+    return (axisValue * (maxSpeed-20) / 100);
+  }
+
+
+  return axisValue * maxSpeed / 100;
+}
+
+
 void driveJoint(motor &joint, int speed, int jointLimit)
 {
-    double pos = joint.position(degrees);
 
-    if (speed > 0 && pos < jointLimit)
-    {
-        joint.spin(forward, speed, percent);
-    }
-    else if (speed < 0 && pos > 0)
-    {
-        joint.spin(reverse, -speed, percent);
-    }
-    else
-    {
-        joint.stop();   // at a limit or stick released: uses the stopping mode set in main
-    }
+
+  double pos = joint.position(degrees);
+
+
+  if (speed > 0 && pos < jointLimit)
+  {
+    joint.spin(forward, speed, percent);
+  }
+  else if (speed < 0 && pos > 0)
+  {
+    joint.spin(reverse, -speed, percent);
+  }
+  else
+  {
+    joint.stop();  
+  }
 }
 
 
-// -----------------------------------------------------------------------------
-// Recording and replay settings
-// -----------------------------------------------------------------------------
-double BaseMotorPos[1000] = {};     // recorded base positions (up to 1000 samples)
-double v1MotorPos[1000] = {};       // recorded shoulder positions
-double gripperMotorPos[1000] = {};  // recorded gripper positions
-int SampleCount = 0;                // how many samples have been recorded so far
-timer SampleTimer;                  // stopwatch used while recording
-const int SAMPLE_MS = 50;           // record one sample every 50 ms
-const int MAX_SAMPLES = 1000;       // the arrays are full after 1000 samples (50 seconds)
-const double TOLERANCE = 3;         // degrees counted as "close enough" to a target
-const double HOME_POS = 30;         // the position all joints return to on shutdown
-
-// Replay tuning (change these while testing)
-const double SNAP = 1.5;            // speed (%) per degree of error. Higher = snappier, too high = shaking
-const double MIN_SPEED = 8;         // slowest speed used, so the motor actually moves
-const double MAX_SPEED = 70;        // fastest speed allowed during replay
-const double DEADBAND = 2;          // within this many degrees the motor just holds
-
-
-// -----------------------------------------------------------------------------
-// Recording
-// -----------------------------------------------------------------------------
-
-// Returns true if an object is within 60 mm of the gripper's distance sensor
 bool IsObjectPickup()
 {
-    if(Distance.objectDistance(mm) < 60){
-        return true;
-    }
-    else{
-        return false;
-    }
+  return Distance.isObjectDetected() && Distance.objectDistance(mm) <= PICKUP_DISTANCE_MM;
 }
 
-// Starts a new recording (overwrites the old one)
+
+// starts/resets old recording
 void StartRecording()
 {
-    SampleCount = 0;        // reset the sample count
-    SampleTimer.clear();    // reset the recording timer
+  SampleCount = 0;      
+  pickupSamples = 0;
+  SampleTimer.clear();  
 }
 
-// Called every pass of the main loop while recording.
-// Every 50 ms, saves each joint's position and whether an object is held.
+
 void Record()
-{
-    if (SampleCount < MAX_SAMPLES && SampleTimer.time(msec) >= SampleCount * SAMPLE_MS) // checks if 50 ms has passed
-    {
-        BaseMotorPos[SampleCount] = baseMotor.position(degrees);
-        v1MotorPos[SampleCount] = v1Motor.position(degrees);
-        gripperMotorPos[SampleCount] = gripperMotor.position(degrees);
-        gripperPickup[SampleCount] = IsObjectPickup();
-
-        SampleCount++;
+{  
+  if (SampleCount < MAX_SAMPLES && SampleTimer.time(msec) >= SampleCount * SAMPLE_MS)
+  {
+    // record !!! YAYYAYAY
+    BaseMotorPos[SampleCount] = baseMotor.position(degrees);
+    v1MotorPos[SampleCount] = v1Motor.position(degrees);
+    v2MotorPos[SampleCount] = v2Motor.position(degrees);
+    gripperMotorPos[SampleCount] = gripperMotor.position(degrees);
+    gripperPickup[SampleCount] = IsObjectPickup();
+    if (gripperPickup[SampleCount]){
+      pickupSamples++;
     }
+
+    SampleCount++;
+  }
 }
 
 
-// -----------------------------------------------------------------------------
-// Replay
-// -----------------------------------------------------------------------------
-
-// Smoothly pushes one joint toward Target (proportional control):
-// far from the target = fast, close to the target = slow.
 void FollowPos (motor &joint, double Target)
 {
-    double error = Target - joint.position(degrees); // difference between target and actual position
+  double error = Target - joint.position(degrees);
+  if (fabs(error) <= DEADBAND){
+    joint.stop();           // IF SO: GTFO!
+    return;
+  }
 
-    if (fabs(error) <= DEADBAND){   // close enough: hold position
-        joint.stop();
-        return;
-    }
 
-    double speed = fabs(error) * SNAP;
-    if (speed < MIN_SPEED){
-        speed = MIN_SPEED;          // too slow won't move the motor, so raise it
-    }
-    if (speed > MAX_SPEED){
-        speed = MAX_SPEED;          // too fast is unsafe, so cap it
-    }
+  double speed = fabs(error) * SNAP;      
+  if (speed < MIN_SPEED){
+    speed = MIN_SPEED;        
+  }
+  if (speed > MAX_SPEED){
+    speed = MAX_SPEED;        
+  }
 
-    if (error > 0)  // target is above the current position
-    {
-        joint.spin(forward, speed, percent);
-    }
-    else            // target is below the current position
-    {
-        joint.spin(reverse, speed, percent);
-    }
+
+  if (error > 0)
+  {
+    joint.spin(forward, speed, percent);
+  }
+  else  
+  {
+    joint.spin(reverse, speed, percent);
+  }
 }
 
-// True when the joint is within TOLERANCE (3 degrees) of the desired position
+
+// EXTRA FUNCTIONS TO HELP OUT MAIN REPLAY FUNCTION
 bool Arrived(motor &joint, double DesiredPos)
 {
-    return fabs(joint.position(degrees) - DesiredPos) <= TOLERANCE;
+  return fabs(joint.position(degrees) - DesiredPos) <= TOLERANCE;  
 }
 
-// True when the user presses LUp again (or RUp, the exit button)
+
 bool StopRequested()
 {
-    return Controller.ButtonLUp.pressing() || Controller.ButtonRUp.pressing();
+  return Controller.ButtonLUp.pressing() || Controller.ButtonRUp.pressing();
 }
 
-// Press LUp once to start replay, press LUp again (or RUp) to stop it.
-// All joints move together and follow the recording by time, blending between
-// samples, so the motion is smooth and runs at the same speed it was recorded.
-// Replay loops until stopped, or until the gripper loses the object.
+
 void Replay()
 {
-    if (SampleCount == 0){  // nothing recorded yet
-        return;
+  if (SampleCount == 0){
+    return; // GET OUT!
+  }
+
+
+  while (Controller.ButtonLUp.pressing())
+  {
+    wait(10, msec);
+  }  
+
+
+  if (pickupSamples == 0)
+  {
+    baseMotor.stop(); v1Motor.stop(); v2Motor.stop(); gripperMotor.stop();
+    running = false;
+    Brain.Screen.clearScreen();
+    wait(2, seconds);
+    return;
+  }
+
+
+  timer ReplayTimer;
+  bool pickupFailed = false;
+  timer MissTimer;
+  bool missing = false;  
+  while (!StopRequested() && !pickupFailed)    
+  {
+   
+    ReplayTimer.clear();        
+    while (!StopRequested() && ReplayTimer.time(msec) < 3000 && !(Arrived(baseMotor, BaseMotorPos[0]) && Arrived(v1Motor, v1MotorPos[0]) && Arrived(gripperMotor, gripperMotorPos[0])))
+    {
+      FollowPos(baseMotor, BaseMotorPos[0]);
+      FollowPos(v1Motor, v1MotorPos[0]);
+      FollowPos(v2Motor, v2MotorPos[0]);
+      FollowPos(gripperMotor, gripperMotorPos[0]);
+      wait(10, msec);
     }
 
-    // Wait until LUp is released. LUp is also the stop button, so without
-    // this the same press that started replay would instantly stop it.
-    while (Controller.ButtonLUp.pressing()) { wait(10, msec); }
 
-    timer ReplayTimer;
-
-    bool pickupFailed = false;
-    timer MissTimer;
-    bool missing = false;   // true while the recording and the sensor disagree
-
-    // Outer loop: repeat the whole replay until stop is pressed
-    while (!StopRequested() && !pickupFailed)
+    missing = false;
+    double totalTime = (SampleCount - 1) * SAMPLE_MS;
+    ReplayTimer.clear();
+    while (!StopRequested() && !pickupFailed && ReplayTimer.time(msec) <= totalTime)
     {
-        // PART 1: move to the first recorded pose (give up after 3 s)
-        ReplayTimer.clear();
-        while (!StopRequested() && ReplayTimer.time(msec) < 3000 &&
-               !(Arrived(baseMotor, BaseMotorPos[0]) && Arrived(v1Motor, v1MotorPos[0]) && Arrived(gripperMotor, gripperMotorPos[0])))
+      // WE GOTTA DO A LIL CALC TO BLEND POSITIONS FROM POINT A TO POINT B
+      // e.g. DIVDE TIME AND MOVEMENT TO CALC MOVEMENT EVERY 0.01S TO REACH
+      // POINT B IN 0.05s
+     
+      double exact = ReplayTimer.time(msec) / (double)SAMPLE_MS;   // e.g. 3.4 = 40% between sample 3 and 4
+      int i = (int)exact;
+      if (i >= SampleCount){
+        i = SampleCount - 1; //time on replay timer / 50ms : Z   (i=3)
+      }
+      double fraction = exact - i; //decimal part of i
+      int j = i + 1; // this would be the next entry after I (j=4)
+      if (j >= SampleCount)
+      {
+        j = i;   // dont go past the end of the list
+      }
+
+
+      FollowPos(baseMotor, BaseMotorPos[i] + (BaseMotorPos[j] - BaseMotorPos[i]) * fraction);
+      FollowPos(v1Motor, v1MotorPos[i] + (v1MotorPos[j] - v1MotorPos[i]) * fraction);
+      FollowPos(v2Motor, v2MotorPos[i] + (v2MotorPos[j] - v2MotorPos[i]) * fraction);
+      FollowPos(gripperMotor, gripperMotorPos[i] + (gripperMotorPos[j] - gripperMotorPos[i]) * fraction);
+
+
+      if (gripperPickup[i] && !IsObjectPickup())
+      {
+        if(!missing)
         {
-            FollowPos(baseMotor, BaseMotorPos[0]);
-            FollowPos(v1Motor, v1MotorPos[0]);
-            FollowPos(gripperMotor, gripperMotorPos[0]);
-            wait(10, msec);
+          MissTimer.clear();  
+          missing = true;
         }
-
-        // PART 2: play the recording back by time.
-        // Samples are 50 ms apart but this loop runs every 10 ms, so each target
-        // is blended between sample i and sample j = i + 1 (linear interpolation):
-        //   target = start + (end - start) * fraction
-        double totalTime = (SampleCount - 1) * SAMPLE_MS;
-        ReplayTimer.clear();
-        while (!StopRequested() && !pickupFailed && ReplayTimer.time(msec) <= totalTime)
-        {
-            double exact = ReplayTimer.time(msec) / (double)SAMPLE_MS;   // e.g. 3.4 = 40% of the way from sample 3 to 4
-            int i = (int)exact;             // current sample (e.g. 3)
-            double fraction = exact - i;    // how far toward the next sample (e.g. 0.4)
-            int j = i + 1;                  // next sample (e.g. 4)
-            if (j >= SampleCount)
-            {
-                j = i;   // don't go past the end of the recording
-            }
-
-            FollowPos(baseMotor, BaseMotorPos[i] + (BaseMotorPos[j] - BaseMotorPos[i]) * fraction);
-            FollowPos(v1Motor, v1MotorPos[i] + (v1MotorPos[j] - v1MotorPos[i]) * fraction);
-            FollowPos(gripperMotor, gripperMotorPos[i] + (gripperMotorPos[j] - gripperMotorPos[i]) * fraction);
-
-            // Pickup check: the recording was holding an object here, but the sensor sees nothing
-            if(gripperPickup[i] && !IsObjectPickup())
-            {
-                if(!missing)
-                {
-                    MissTimer.clear();   // the mismatch just started
-                    missing = true;
-                }
-                else if(MissTimer.time(msec) > 500)
-                {   // object missing for over 0.5 s: stop the replay
-                    pickupFailed = true;
-                }
-            }
-            else
-            {
-                missing = false; // object detected again, reset
-            }
-
-            wait(10, msec); // loop runs every 10 ms
+        else if(MissTimer.time(msec) >= PICKUP_TIMEOUT_MS)
+        {  
+          pickupFailed = true;
+          running = false;
+          Brain.Screen.clearScreen();
+          Brain.Screen.printAt(10, 40, "Pickup Failed!");
         }
+      }
+      else
+      {
+        missing = false;
+      }
 
-        wait(10, msec);
+
+      wait(10, msec);
     }
 
-    while (Controller.ButtonLUp.pressing()) { wait(10, msec); }   // so the stop press doesn't restart replay
 
-    baseMotor.stop();
-    v1Motor.stop();
-    gripperMotor.stop();
+    wait(10, msec);
+  }
+
+
+
+
+  baseMotor.stop();
+  v1Motor.stop();
+  v2Motor.stop();
+  gripperMotor.stop();
+  while (running && Controller.ButtonLUp.pressing()){
+    wait(10, msec);
+  }
 }
 
 
-// -----------------------------------------------------------------------------
-// Shutdown
-// -----------------------------------------------------------------------------
-
-// Moves one joint toward defaultPos at a slow, fixed speed
-void DefaultPos(motor &joint, double defaultPos)
+bool EaseToPos(motor &joint, double target, double maxSpeed)
 {
-    directionType direction;
+  double error = target - joint.position(degrees);
 
-    if (joint.position(degrees) < defaultPos)
-    {
-        direction = forward;
-    }
-    else
-    {
-        direction = reverse;
-    }
 
-    if (fabs(joint.position(degrees) - defaultPos) > TOLERANCE)
-    {
-        joint.spin(direction, 25, percent);
-    }
-    else
-    {
-        joint.stop();
-    }
+
+
+  if (fabs(error) <= TOLERANCE)
+  {
+    joint.stop();            
+    return true;
+    Brain.Screen.print("CORRECT");
+  }
+
+
+
+
+  double speed = fabs(error) * 0.4;  
+  if (speed < 5){
+    speed = 5;
+  }
+  if (speed > maxSpeed){
+    speed = maxSpeed;
+  }
+
+
+
+
+  if (error > 0){
+    joint.spin(forward, speed, percent);
+  }
+  else{
+    joint.spin(reverse, speed, percent);
+  }          
+
+
+
+
+  return false;
 }
 
-// Moves every joint toward HOME_POS
-void ShutDown ()
+
+bool ShutDown()
 {
-    DefaultPos(baseMotor, HOME_POS);
-    DefaultPos(v1Motor, HOME_POS);
-    DefaultPos(gripperMotor, HOME_POS);
+  if (!EaseToPos(gripperMotor, HOME_POS, 30)){
+    return false;
+  }
+  if (!EaseToPos(baseMotor,    HOME_POS, 30)){
+    return false;
+  }
+  if (!EaseToPos(v2Motor,      HOME_POS, 25)){
+    return false;
+  }
+  return EaseToPos(v1Motor,    HOME_POS, 15);  
 }
 
 
-// -----------------------------------------------------------------------------
-// Controls
-// -----------------------------------------------------------------------------
+int Ramp(int current, int target)
+{
+  if (target > current + ACCEL_STEP){
+    return current + ACCEL_STEP;    
+  }
+  if (target < current - ACCEL_STEP){
+    return current - ACCEL_STEP;    
+  }
 
-// Reads the joysticks and drives each joint:
-//   Axis C = base, Axis D = shoulder, Axis B = gripper
-// RUp ends the program.
+
+  return target;                      
+}
+
+
 void UpdateControls()
-{
-    driveJoint(baseMotor, JoystickToSpeed(Controller.AxisC.position(), 100), BaseLimit);
-    driveJoint(v1Motor, JoystickToSpeed(Controller.AxisD.position(), 70) , v1Limit);
-    driveJoint(gripperMotor, JoystickToSpeed(Controller.AxisB.position(), 70) , gripLimit);
+{    
+  baseSpeed = Ramp(baseSpeed, JoystickToSpeed(-Controller.AxisC.position(), 100));
+  v1Speed   = Ramp(v1Speed,   V1JoystickToSpeed(Controller.AxisD.position(), 40));
+  v2Speed   = Ramp(v2Speed,   JoystickToSpeed(-Controller.AxisA.position(), 70));
+  gripSpeed = Ramp(gripSpeed, JoystickToSpeed(-Controller.AxisB.position(), 70));
 
-    if (Controller.ButtonRUp.pressing())
+
+
+
+  driveJoint(baseMotor, baseSpeed, BaseLimit);
+  driveJoint(v1Motor, v1Speed , v1Limit);
+  driveJoint(v2Motor, v2Speed , v2Limit);
+  driveJoint(gripperMotor, gripSpeed , gripLimit);
+
+
+
+
+  if (Controller.ButtonRUp.pressing())
+  {
+    running = false;
+  }
+}
+
+
+
+
+int main()
+{
+  vexcodeInit();
+  Brain.Screen.printAt(10, 20,  "Final Project");
+  Brain.Screen.printAt(10, 40,  "Manual: RDown");
+  Brain.Screen.printAt(10, 60,  "Record:  LDown");
+  Brain.Screen.printAt(10, 80,  "Replay:  LUp");
+  Brain.Screen.printAt(10, 100, "Shutdown: RUp");
+
+
+
+
+  baseMotor.setStopping(hold);
+  v1Motor.setStopping(hold);
+  v2Motor.setStopping(hold);
+  gripperMotor.setStopping(brake);
+  InitProgram();
+
+
+
+
+  bool wasRecording = false;  
+  TouchLED9.on(blue);
+
+
+  while(running)
+  {
+    UpdateControls(); // checks every input to see any changes
+    wait(10,msec);
+
+
+
+
+    if (Controller.ButtonLDown.pressing())
+    {
+      if (!wasRecording)
+      {
+        StartRecording();
+        Brain.Screen.clearScreen();
+        Brain.Screen.printAt ( 10 , 40, "Recording..." );
+        TouchLED9.setBlink(red, 0.5, 0.5);  
+      }
+      wasRecording = true;
+
+
+      Record();              
+    }
+    else
+    {
+    if (wasRecording)                      
+    {
+        TouchLED9.on(blue);
+        Brain.Screen.clearScreen();
+        Brain.Screen.printAt(10, 40, "Manual Mode");
+    }
+   
+    wasRecording = false;
+
+
+    }
+
+
+
+
+    if (Controller.ButtonLUp.pressing())
+    {
+      Brain.Screen.clearScreen();
+      Brain.Screen.printAt ( 10 , 40, "Replaying..." );
+      TouchLED9.on(green);
+      Replay();
+
+
+      if (running)
+      {
+        TouchLED9.on(blue);
+        Brain.Screen.clearScreen();
+        Brain.Screen.printAt ( 10 , 40, "Manual Mode" );
+      }
+    }
+
+
+
+
+    if (TouchLED9.pressing())
     {
       running = false;
     }
+  }
+
+
+
+
+  const int SHUTDOWN_TIMEOUT_MS = 20000;
+  timeStop.clear();  
+  ShutdownStallTimer.clear();
+  TouchLED9.on(purple);
+  Brain.Screen.clearScreen();
+  Brain.Screen.printAt ( 4 , 20, "Shutting down..." );
+  bool shutdownDone = false;
+
+
+
+
+  while (!shutdownDone && timeStop.time(msec) < SHUTDOWN_TIMEOUT_MS)
+  {
+    shutdownDone = ShutDown();
+    wait(10, msec);
+  }
+
+
+  Brain.Screen.clearScreen();
+  Brain.Screen.printAt ( 4 , 20, "Shutdown Complete" );
+
+
+  TouchLED9.off();
+  baseMotor.stop();
+  v1Motor.stop();
+  v2Motor.stop();
+  gripperMotor.stop();
+  wait(1, sec);
+  Brain.programStop();
+
+
+  return EXIT_SUCCESS;
 }
 
 
-// -----------------------------------------------------------------------------
-// Main
-// -----------------------------------------------------------------------------
-int main()
-{
-    vexcodeInit();
-    Brain.Screen.printAt(10, 20,  "Final Project");
-    Brain.Screen.printAt(10, 40,  "Manual: RDown");
-    Brain.Screen.printAt(10, 60,  "Record:  LDown");
-    Brain.Screen.printAt(10, 80,  "Replay:  LUp");
-    Brain.Screen.printAt(10, 100, "Shutdown: RUp");
-    InitProgram();
 
-    baseMotor.setStopping(hold);
-    v1Motor.setStopping(hold);
-    gripperMotor.setStopping(brake); // brake grips objects better when not moving
-
-    bool wasRecording = false;
-
-    TouchLED9.on(blue);
-
-    while(running)
-    {
-        UpdateControls(); // check every input for changes
-        wait(10,msec);    // short delay between inputs so control is smoother
-
-        // Hold LDown to record. Releasing it ends the recording.
-        if (Controller.ButtonLDown.pressing())
-        {
-            if (!wasRecording)   // only on the first loop of the press
-            {
-                StartRecording();
-                Brain.Screen.clearScreen();
-                Brain.Screen.printAt ( 10 , 40, "Recording..." );
-                TouchLED9.setBlink(red, 0.5, 0.5);
-            }
-            wasRecording = true;
-
-            Record();   // every loop while LDown is held
-        }
-        else
-        {
-            if (wasRecording)   // recording just ended, back to manual
-            {
-                TouchLED9.on(blue);
-                Brain.Screen.clearScreen();
-                Brain.Screen.printAt(10, 40, "Manual Mode");
-            }
-
-            wasRecording = false;
-        }
-
-        // LUp: pause manual control and replay the recording
-        if (Controller.ButtonLUp.pressing())
-        {
-            Brain.Screen.clearScreen();
-            Brain.Screen.printAt ( 10 , 40, "Replaying..." );
-            TouchLED9.on(green);
-            Replay();
-
-            TouchLED9.on(blue);
-            Brain.Screen.clearScreen();
-            Brain.Screen.printAt ( 10 , 40, "Manual Mode" );
-        }
-
-        if (TouchLED9.pressing())
-        {
-            running = false;
-        }
-    }
-
-    // Shutdown: return every joint to HOME_POS, or give up after 10 seconds
-    const int SHUTDOWN_TIMEOUT_MS = 10000;
-    timeStop.clear();   // restart the timer right before the loop
-
-    TouchLED9.on(purple);
-    Brain.Screen.clearScreen();
-    Brain.Screen.printAt ( 4 , 20, "Shutting down..." );
-
-    // keep going while ANY joint is away from HOME_POS and we haven't timed out
-    while ((fabs(baseMotor.position(degrees) - HOME_POS) > TOLERANCE ||
-            fabs(v1Motor.position(degrees) - HOME_POS) > TOLERANCE ||
-            fabs(gripperMotor.position(degrees) - HOME_POS) > TOLERANCE)
-        && timeStop.time(msec) < SHUTDOWN_TIMEOUT_MS)
-    {
-        ShutDown();
-        wait(10, msec);
-    }
-
-    Brain.Screen.clearScreen();
-    Brain.Screen.printAt ( 4 , 20, "Shutdown Complete" );
-
-    TouchLED9.off();
-    baseMotor.stop();
-    v1Motor.stop();
-    gripperMotor.stop();
-    wait(2, sec);
-    Brain.programStop();
-
-    return EXIT_SUCCESS;
-}
